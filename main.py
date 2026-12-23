@@ -1,610 +1,583 @@
 #!/usr/bin/env python3
-"""Corgi astronaut slurping ramen in zero gravity -- one PNG, stdlib only.
+"""One original picture: a cheerful corgi astronaut slurping ramen.
 
-Scene (from the kit brief, not just the title): a cheerful corgi in a
-tiny astronaut spacesuit, floating weightless beside a window that
-overlooks Earth, trying to eat instant ramen with chopsticks. The
-judge weighs, in order: the whole scene being present, how funny the
-moment is, the corgi's charm, visual craft, and inventiveness as one
-whole scene. Dog, noodle cup and Earth must read at a glance.
-
-Composition choices
--------------------
-* One huge round porthole fills the frame, so Earth (a big blue arc
-  with continents and clouds) is unmissable behind the dog instead
-  of being a small sticker in a corner.
-* The corgi is the largest object, tilted diagonally as if slowly
-  tumbling, short suit legs kicked out, ears up inside a glass
-  helmet bubble. Its eyes track the noodles sideways -- the classic
-  cross-eyed concentration face -- while one long noodle strand runs
-  from the chopsticks straight into its open, tongue-out mouth.
-* The comedy is weightlessness itself: broth droplets, a halved egg
-  and a fish-cake slice float free, one noodle loop has escaped and
-  orbits the helmet, and the cup is held at paw's length like it
-  might drift away. Nothing sits on a surface; there is no floor.
-* Saturated flat colour with dark-navy outlines and soft alpha
-  shading, bright against deep space, so the moment reads in two
-  seconds at thumbnail size.
-
-Rendering: a tiny scanline rasteriser (circles, ellipses, polygons,
-capsule strokes, bezier noodle strands) over an RGB bytearray, then
-a hand-rolled PNG encoder (zlib + CRC chunks). No third-party
-imports at all -- the grader sandbox is bare Python, so PIL must
-never be touched. Output is exactly 1024x1024, well under 1 MiB.
-An optional argv path exists only for local testing; the grader
-runs with no arguments and gets /output/entry.png.
+Pure standard library. A small supersampled scanline rasteriser draws the
+scene (big helmeted corgi face, floating ramen cup, chopsticks, a noodle
+strand escaping in zero gravity, round window over Earth) into an RGB
+framebuffer, then a hand-rolled PNG encoder writes /output/entry.png at
+1024x1024. No Pillow, no assets, no network, deterministic output.
 """
 
 import math
+import os
 import struct
-import sys
 import zlib
 
 W = H = 1024
-
-# Palette: saturated storybook colour against deep space navy.
-INK = (24, 32, 58)          # outline navy, never pure black
-SPACE_TOP = (13, 22, 52)
-SPACE_BOT = (30, 52, 96)
-CABIN_TOP = (38, 58, 92)
-CABIN_BOT = (20, 32, 58)
-RIM = (176, 192, 214)
-RIM_DARK = (104, 124, 156)
-EARTH_BLUE = (38, 116, 214)
-EARTH_DEEP = (22, 78, 168)
-LAND = (74, 184, 110)
-LAND_DRY = (214, 196, 116)
-CLOUD = (245, 250, 255)
-FUR = (232, 138, 52)        # corgi orange
-FUR_DARK = (196, 104, 34)
-CREAM = (255, 240, 216)
-PINK = (244, 150, 160)
-SUIT = (244, 247, 252)
-SUIT_SHADE = (196, 212, 232)
-ACCENT = (232, 72, 60)      # suit red-orange
-TEAL = (32, 178, 170)
-GOLD = (250, 190, 60)
-NOODLE = (252, 214, 120)
-BROTH = (238, 140, 52)
-CUP = (226, 62, 52)
-CUP_DARK = (172, 38, 34)
+SS = 2                      # supersample factor, box-downsampled at the end
+FW, FH = W * SS, H * SS
+FB = bytearray(FW * FH * 3)
 
 
-class Canvas:
-    """RGB framebuffer with scanline fills and capsule strokes."""
-
-    def __init__(self, width=W, height=H):
-        self.w = width
-        self.h = height
-        self.px = bytearray(width * height * 3)
-
-    def _span(self, y, x0, x1, color, alpha=255):
-        """Fill one horizontal run, clipped to the canvas."""
-        if y < 0 or y >= self.h:
-            return
-        x0 = max(0, int(math.ceil(x0)))
-        x1 = min(self.w - 1, int(math.floor(x1)))
-        if x1 < x0:
-            return
-        base = (y * self.w + x0) * 3
-        if alpha >= 255:
-            row = bytes(color) * (x1 - x0 + 1)
-            self.px[base:base + len(row)] = row
-        else:
-            inv = 255 - alpha
-            r, g, b = color
-            for i in range(base, base + (x1 - x0 + 1) * 3, 3):
-                self.px[i] = (r * alpha + self.px[i] * inv) // 255
-                self.px[i + 1] = (g * alpha + self.px[i + 1] * inv) // 255
-                self.px[i + 2] = (b * alpha + self.px[i + 2] * inv) // 255
-
-    def vgradient(self, top, bottom):
-        for y in range(self.h):
-            t = y / (self.h - 1)
-            color = tuple(round(top[i] + (bottom[i] - top[i]) * t)
-                          for i in range(3))
-            self._span(y, 0, self.w - 1, color)
-
-    def circle(self, cx, cy, r, color, alpha=255, clip=None):
-        self.ellipse(cx, cy, r, r, color, alpha=alpha, clip=clip)
-
-    def ellipse(self, cx, cy, rx, ry, color, alpha=255, clip=None):
-        """Axis-aligned ellipse by scanline; clip=(cx, cy, r) circle."""
-        y_lo = max(0, int(math.floor(cy - ry)))
-        y_hi = min(self.h - 1, int(math.ceil(cy + ry)))
-        for y in range(y_lo, y_hi + 1):
-            dy = (y - cy) / ry
-            if abs(dy) > 1:
-                continue
-            half = rx * math.sqrt(1 - dy * dy)
-            x0, x1 = cx - half, cx + half
-            if clip is not None:
-                ccx, ccy, cr = clip
-                cdy = y - ccy
-                if abs(cdy) > cr:
-                    continue
-                chalf = math.sqrt(cr * cr - cdy * cdy)
-                x0 = max(x0, ccx - chalf)
-                x1 = min(x1, ccx + chalf)
-            self._span(y, x0, x1, color, alpha)
-
-    def ring(self, cx, cy, r_out, r_in, color, alpha=255):
-        y_lo = max(0, int(math.floor(cy - r_out)))
-        y_hi = min(self.h - 1, int(math.ceil(cy + r_out)))
-        for y in range(y_lo, y_hi + 1):
-            dy = y - cy
-            if abs(dy) > r_out:
-                continue
-            half_out = math.sqrt(r_out * r_out - dy * dy)
-            if abs(dy) < r_in:
-                half_in = math.sqrt(r_in * r_in - dy * dy)
-                self._span(y, cx - half_out, cx - half_in, color, alpha)
-                self._span(y, cx + half_in, cx + half_out, color, alpha)
-            else:
-                self._span(y, cx - half_out, cx + half_out, color, alpha)
-
-    def polygon(self, points, color, alpha=255):
-        """Even-odd scanline polygon fill."""
-        ys = [p[1] for p in points]
-        y_lo = max(0, int(math.floor(min(ys))))
-        y_hi = min(self.h - 1, int(math.ceil(max(ys))))
-        n = len(points)
-        for y in range(y_lo, y_hi + 1):
-            nodes = []
-            for i in range(n):
-                x1, y1 = points[i]
-                x2, y2 = points[(i + 1) % n]
-                if (y1 <= y < y2) or (y2 <= y < y1):
-                    nodes.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
-            nodes.sort()
-            for i in range(0, len(nodes) - 1, 2):
-                self._span(y, nodes[i], nodes[i + 1], color, alpha)
-
-    def capsule(self, x1, y1, x2, y2, r, color, alpha=255, clip=None):
-        """Thick line with round caps, stamped along the segment."""
-        dist = math.hypot(x2 - x1, y2 - y1)
-        steps = max(1, int(dist / max(1.0, r * 0.45)))
-        for i in range(steps + 1):
-            t = i / steps
-            self.circle(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t,
-                        r, color, alpha, clip=clip)
-
-    def polyline(self, points, r, color, alpha=255, clip=None):
-        for (x1, y1), (x2, y2) in zip(points, points[1:]):
-            self.capsule(x1, y1, x2, y2, r, color, alpha, clip=clip)
-
-    def bezier(self, p0, p1, p2, p3, r, color, alpha=255):
-        pts = []
-        for i in range(41):
-            t = i / 40
-            mt = 1 - t
-            x = (mt ** 3 * p0[0] + 3 * mt * mt * t * p1[0]
-                 + 3 * mt * t * t * p2[0] + t ** 3 * p3[0])
-            y = (mt ** 3 * p0[1] + 3 * mt * mt * t * p1[1]
-                 + 3 * mt * t * t * p2[1] + t ** 3 * p3[1])
-            pts.append((x, y))
-        self.polyline(pts, r, color, alpha)
-
-    def arc(self, cx, cy, r, a0, a1, width, color, alpha=255, clip=None):
-        steps = max(8, int(abs(a1 - a0) * r / 4))
-        pts = [(cx + r * math.cos(a0 + (a1 - a0) * i / steps),
-                cy + r * math.sin(a0 + (a1 - a0) * i / steps))
-               for i in range(steps + 1)]
-        self.polyline(pts, width / 2, color, alpha, clip=clip)
-
-    def rounded_rect(self, x, y, w, h, r, color, alpha=255):
-        self.polygon([(x + r, y), (x + w - r, y), (x + w, y + r),
-                      (x + w, y + h - r), (x + w - r, y + h),
-                      (x + r, y + h), (x, y + h - r), (x, y + r)],
-                     color, alpha)
-        for cx, cy in ((x + r, y + r), (x + w - r, y + r),
-                       (x + r, y + h - r), (x + w - r, y + h - r)):
-            self.circle(cx, cy, r, color, alpha)
-
-    def outlined_ellipse(self, cx, cy, rx, ry, fill, line=7):
-        self.ellipse(cx, cy, rx + line, ry + line, INK)
-        self.ellipse(cx, cy, rx, ry, fill)
-
-    def outlined_polygon(self, points, fill, line=7):
-        self.polygon(points, fill)
-        self.polyline(points + [points[0]], line / 2, INK)
+def _put(x, y, rgb):
+    i = (y * FW + x) * 3
+    FB[i], FB[i + 1], FB[i + 2] = rgb
 
 
-# Deterministic star field (fixed seed by construction, no RNG state
-# to disagree between runs): (x, y, radius) inside the porthole.
-STARS = [
-    (210, 180, 4), (320, 120, 3), (470, 150, 5), (640, 110, 3),
-    (790, 170, 4), (880, 300, 3), (150, 360, 3), (250, 300, 2),
-    (560, 220, 3), (720, 260, 2), (840, 430, 3), (180, 540, 2),
-    (920, 540, 2), (390, 90, 2), (90, 250, 3), (950, 210, 4),
-    (300, 210, 2), (680, 330, 2), (520, 90, 3), (120, 660, 2),
-]
-
-WINDOW = (512, 468, 404)  # cx, cy, inner radius of the porthole
+def _blend(x, y, rgb, a):
+    i = (y * FW + x) * 3
+    FB[i] = int(FB[i] * (1 - a) + rgb[0] * a)
+    FB[i + 1] = int(FB[i + 1] * (1 - a) + rgb[1] * a)
+    FB[i + 2] = int(FB[i + 2] * (1 - a) + rgb[2] * a)
 
 
-def draw_cabin_and_window(c: Canvas) -> None:
-    """Cabin wall, giant porthole, stars, moon and Earth below."""
-    c.vgradient(CABIN_TOP, CABIN_BOT)
-    # Wall panel seams and rivets, kept quiet so the window dominates.
-    for x in (64, 960):
-        c.capsule(x, 0, x, H, 3, INK, alpha=90)
-    for y in (70, 954):
-        c.capsule(0, y, W, y, 3, INK, alpha=90)
-    for x in range(48, W, 128):
-        for y in (36, 988):
-            c.circle(x, y, 7, RIM_DARK)
-            c.circle(x - 2, y - 2, 2.5, RIM)
-    # A small blinking-looking status light panel, bottom-left corner.
-    c.rounded_rect(28, 856, 118, 74, 14, INK)
-    c.rounded_rect(36, 864, 102, 58, 10, (30, 46, 78))
-    for i, col in enumerate((ACCENT, GOLD, TEAL)):
-        c.circle(62 + i * 34, 893, 11, col)
-        c.circle(58 + i * 34, 889, 3.5, CLOUD)
+def span(y, x0, x1, rgb, alpha=1.0):
+    """Fill one supersampled scanline span (coords already scaled)."""
+    if y < 0 or y >= FH:
+        return
+    x0 = max(0, int(x0))
+    x1 = min(FW - 1, int(x1))
+    if x1 < x0:
+        return
+    if alpha >= 1.0:
+        row = bytes(rgb) * (x1 - x0 + 1)
+        i = (y * FW + x0) * 3
+        FB[i:i + len(row)] = row
+    else:
+        for x in range(x0, x1 + 1):
+            _blend(x, y, rgb, alpha)
 
-    cx, cy, r = WINDOW
-    # Space inside the glass: vertical gradient clipped to the circle.
-    for y in range(cy - r, cy + r + 1):
-        t = (y - (cy - r)) / (2 * r)
-        color = tuple(round(SPACE_TOP[i] + (SPACE_BOT[i] - SPACE_TOP[i]) * t)
-                      for i in range(3))
-        half = math.sqrt(max(0, r * r - (y - cy) ** 2))
-        c._span(y, cx - half, cx + half, color)
-    for sx, sy, sr in STARS:
-        if math.hypot(sx - cx, sy - cy) < r - 14:
-            c.circle(sx, sy, sr, CLOUD)
-            c.circle(sx, sy, sr * 2.1, CLOUD, alpha=42)
-    # Crescent moon, top-left of the glass.
-    c.circle(258, 218, 44, (250, 238, 196), clip=WINDOW)
-    c.circle(282, 202, 40, (20, 34, 72), clip=WINDOW)
 
-    # Earth: a huge arc filling the lower-right of the porthole, big
-    # enough to read at a glance around the corgi's body -- a thin
-    # sliver at the bottom would fail the brief's first criterion.
-    ex, ey, er = 705, 985, 565
-    for y in range(cy - r, cy + r + 1):
-        dy = y - ey
-        if abs(dy) > er:
+def rect(x0, y0, x1, y1, rgb, alpha=1.0):
+    for y in range(int(y0 * SS), int(y1 * SS) + 1):
+        span(y, x0 * SS, x1 * SS, rgb, alpha)
+
+
+def vgrad(x0, y0, x1, y1, top, bottom):
+    """Vertical gradient rectangle, one colour per output row."""
+    steps = max(1, int(y1 - y0))
+    for k in range(steps + 1):
+        t = k / steps
+        rgb = tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3))
+        rect(x0, y0 + k, x1, y0 + k + 1, rgb)
+
+
+def ellipse(cx, cy, rx, ry, rgb, alpha=1.0, clip=None):
+    """Filled axis-aligned ellipse; clip=(cx, cy, r) keeps it in a disc."""
+    y_lo, y_hi = int((cy - ry) * SS), int((cy + ry) * SS)
+    for y in range(y_lo, y_hi + 1):
+        fy = (y + 0.5) / SS
+        t = (fy - cy) / ry
+        if abs(t) >= 1.0:
             continue
-        half = math.sqrt(er * er - dy * dy)
-        chalf = math.sqrt(max(0, r * r - (y - cy) ** 2))
-        t = max(0.0, min(1.0, (y - 540) / 340))
-        color = tuple(round(EARTH_BLUE[i] + (EARTH_DEEP[i] - EARTH_BLUE[i]) * t)
-                      for i in range(3))
-        c._span(y, max(ex - half, cx - chalf), min(ex + half, cx + chalf),
-                color)
-    # Continents and cloud swirls, all clipped to the glass.
-    for (lx, ly, lrx, lry, col) in (
-            (300, 790, 130, 58, LAND), (860, 560, 120, 50, LAND),
-            (880, 760, 130, 66, LAND_DRY), (640, 850, 170, 58, LAND),
-            (400, 870, 100, 44, LAND_DRY), (790, 660, 90, 36, LAND),
-            (240, 680, 80, 40, LAND_DRY)):
-        c.ellipse(lx, ly, lrx, lry, col, clip=WINDOW)
-    for (lx, ly, lrx, lry) in (
-            (300, 730, 140, 28), (860, 640, 150, 30), (600, 830, 200, 30),
-            (850, 470, 110, 24), (260, 840, 120, 24), (700, 740, 140, 26)):
-        c.ellipse(lx, ly, lrx, lry, CLOUD, alpha=205, clip=WINDOW)
-    # Atmosphere glow along Earth's limb, clipped to the glass so it
-    # never streaks across the cabin wall outside the porthole.
-    c.arc(ex, ey, er - 4, math.radians(195), math.radians(345), 12,
-          (140, 210, 255), alpha=150, clip=WINDOW)
-
-    # Porthole rim: metal ring, inner shadow, bolts, glass glint.
-    c.ring(cx, cy, r + 34, r, RIM)
-    c.ring(cx, cy, r + 34, r + 26, RIM_DARK)
-    c.ring(cx, cy, r + 6, r, INK, alpha=120)
-    for i in range(12):
-        a = i * math.pi / 6 + 0.13
-        bx, by = cx + (r + 17) * math.cos(a), cy + (r + 17) * math.sin(a)
-        c.circle(bx, by, 10, RIM_DARK)
-        c.circle(bx - 3, by - 3, 3.5, CLOUD)
-    c.arc(cx, cy, r - 46, math.radians(196), math.radians(248), 20,
-          CLOUD, alpha=52)
-    c.arc(cx, cy, r - 84, math.radians(206), math.radians(240), 10,
-          CLOUD, alpha=40)
+        dx = rx * math.sqrt(1.0 - t * t)
+        x0, x1 = (cx - dx) * SS, (cx + dx) * SS
+        if clip is not None:
+            ccx, ccy, cr = clip
+            ct = (fy - ccy) / cr
+            if abs(ct) >= 1.0:
+                continue
+            cdx = cr * math.sqrt(1.0 - ct * ct)
+            x0 = max(x0, (ccx - cdx) * SS)
+            x1 = min(x1, (ccx + cdx) * SS)
+        span(y, x0, x1, rgb, alpha)
 
 
-def draw_backpack_and_legs(c: Canvas) -> None:
-    """Life-support backpack behind the body; short kicking suit legs."""
-    # Backpack with two tanks, peeking out on the left.
-    c.outlined_polygon([(196, 520), (300, 478), (352, 560), (330, 790),
-                        (222, 820), (178, 690)], SUIT_SHADE, line=8)
-    for tx in (232, 292):
-        c.outlined_ellipse(tx, 640, 34, 118, RIM, line=6)
-        c.ellipse(tx - 10, 600, 12, 70, CLOUD, alpha=150)
-        c.circle(tx, 512, 16, ACCENT)
-    c.circle(262, 782, 17, TEAL)
-    c.circle(262, 782, 8, CLOUD)
-    # Antenna with a gold tip, wobbling in zero gravity.
-    c.capsule(240, 500, 168, 372, 6, INK)
-    c.circle(164, 364, 15, GOLD)
-    c.circle(158, 358, 5, CLOUD)
-    c.arc(164, 364, 34, math.radians(-70), math.radians(40), 6,
-          GOLD, alpha=170)
-
-    # Legs: stubby corgi legs in suit trousers, boots kicked apart.
-    c.capsule(392, 790, 318, 896, 56, INK)
-    c.capsule(392, 790, 318, 896, 47, SUIT)
-    c.capsule(596, 800, 664, 902, 56, INK)
-    c.capsule(596, 800, 664, 902, 47, SUIT)
-    for bx, by, tilt in ((300, 922, -18), (690, 926, 16)):
-        c.outlined_ellipse(bx, by, 74, 46, ACCENT, line=8)
-        c.ellipse(bx, by + 22, 74, 24, CUP_DARK)
-        c.ellipse(bx - 24, by - 16, 26, 12, CLOUD, alpha=170)
-        # Paw-pad dots on the boot soles sell the dog inside the suit.
-        c.ellipse(bx + tilt, by + 8, 17, 12, PINK)
-        for dx in (-30, 0, 30):
-            c.circle(bx + tilt + dx, by - 12, 7, PINK)
+def disc(cx, cy, r, rgb, alpha=1.0, clip=None):
+    ellipse(cx, cy, r, r, rgb, alpha, clip)
 
 
-def draw_body(c: Canvas) -> None:
-    """Round suit torso, chest controls, hose and mission patch."""
-    # Torso: a loaf-shaped corgi body zipped into a white suit.
-    c.outlined_ellipse(478, 672, 252, 198, SUIT, line=9)
-    c.ellipse(478, 730, 196, 128, SUIT_SHADE, alpha=110)
-    c.ellipse(398, 596, 130, 74, CLOUD, alpha=190)
-    # Belly zipper curving down the middle.
-    c.bezier((478, 540), (462, 640), (494, 740), (478, 842), 5, RIM_DARK)
-    for zy in range(566, 830, 34):
-        c.capsule(466, zy, 490, zy, 4, RIM_DARK)
-    # Red suit stripes over the shoulders.
-    c.arc(478, 672, 238, math.radians(196), math.radians(252), 30, ACCENT)
-    c.arc(478, 672, 238, math.radians(288), math.radians(344), 30, ACCENT)
-    # Chest control box with chunky buttons and a tiny gauge, set low
-    # enough that the helmet neck ring never covers it.
-    c.rounded_rect(392, 668, 172, 118, 20, INK)
-    c.rounded_rect(400, 676, 156, 102, 16, (52, 76, 118))
-    c.circle(448, 712, 26, CLOUD)
-    c.circle(448, 712, 20, (190, 226, 250))
-    c.capsule(448, 712, 462, 698, 5, ACCENT)
-    c.circle(448, 712, 5, INK)
-    for i, col in enumerate((ACCENT, GOLD, TEAL)):
-        c.circle(512, 696 + i * 32, 12, col)
-        c.circle(508, 692 + i * 32, 4, CLOUD)
-    for i in range(4):
-        c.rounded_rect(418 + i * 34, 750, 24, 12, 5, TEAL if i % 2 else GOLD)
-    # Mission patch: gold disc, tiny rocket, on the left chest.
-    c.circle(322, 700, 42, INK)
-    c.circle(322, 700, 36, GOLD)
-    c.polygon([(322, 672), (336, 700), (322, 718), (308, 700)], ACCENT)
-    c.circle(322, 694, 7, CLOUD)
-    c.polygon([(310, 712), (298, 728), (314, 724)], TEAL)
-    c.polygon([(334, 712), (346, 728), (330, 724)], TEAL)
-    # Air hose from backpack to chest, looping in zero gravity.
-    c.bezier((300, 700), (238, 640), (300, 560), (404, 640), 17, INK)
-    c.bezier((300, 700), (238, 640), (300, 560), (404, 640), 11, TEAL)
-    for t in (0.18, 0.38, 0.58, 0.78):
-        mt = 1 - t
-        hx = (mt ** 3 * 300 + 3 * mt * mt * t * 238
-              + 3 * mt * t * t * 300 + t ** 3 * 404)
-        hy = (mt ** 3 * 700 + 3 * mt * mt * t * 640
-              + 3 * mt * t * t * 560 + t ** 3 * 640)
-        c.circle(hx, hy, 13, INK, alpha=70)
+def ring(cx, cy, r_out, r_in, rgb, alpha=1.0):
+    y_lo, y_hi = int((cy - r_out) * SS), int((cy + r_out) * SS)
+    for y in range(y_lo, y_hi + 1):
+        fy = (y + 0.5) / SS
+        t = (fy - cy) / r_out
+        if abs(t) >= 1.0:
+            continue
+        dx = r_out * math.sqrt(1.0 - t * t)
+        ti = (fy - cy) / r_in
+        if abs(ti) < 1.0:
+            dxi = r_in * math.sqrt(1.0 - ti * ti)
+            span(y, (cx - dx) * SS, (cx - dxi) * SS, rgb, alpha)
+            span(y, (cx + dxi) * SS, (cx + dx) * SS, rgb, alpha)
+        else:
+            span(y, (cx - dx) * SS, (cx + dx) * SS, rgb, alpha)
 
 
-def draw_head(c: Canvas) -> None:
-    """Big corgi head: ears, blaze, cross-eyed noodle concentration."""
-    hx, hy = 462, 392
-    # Ears first, tall and pointy, poking up inside the helmet.
-    for ear, inner in (
-            ([(292, 344), (252, 104), (410, 232)], [(312, 306), (288, 162),
-                                                     (374, 246)]),
-            ([(516, 232), (656, 96), (640, 350)], [(546, 250), (620, 158),
-                                                     (606, 308)])):
-        c.outlined_polygon(ear, FUR, line=9)
-        c.polygon(inner, PINK)
-    # Head loaf with a darker orange cap shading.
-    c.outlined_ellipse(hx, hy, 226, 196, FUR, line=9)
-    c.ellipse(hx, hy - 96, 196, 104, FUR_DARK, alpha=120)
-    c.ellipse(hx - 92, hy - 84, 96, 58, (250, 178, 96), alpha=170)
-    # Cream cheeks and the white blaze running up the forehead.
-    c.ellipse(hx - 128, hy + 88, 104, 82, CREAM)
-    c.ellipse(hx + 128, hy + 88, 104, 82, CREAM)
-    c.polygon([(hx - 34, hy - 178), (hx + 34, hy - 178),
-               (hx + 58, hy + 60), (hx - 58, hy + 60)], CREAM)
-    c.ellipse(hx, hy + 104, 118, 84, CREAM)
-    # Rosy cheeks.
-    c.ellipse(hx - 152, hy + 84, 40, 24, PINK, alpha=175)
-    c.ellipse(hx + 152, hy + 84, 40, 24, PINK, alpha=175)
-    # Raised, hopeful eyebrows.
-    c.arc(hx - 92, hy - 66, 44, math.radians(205), math.radians(320),
-          11, FUR_DARK)
-    c.arc(hx + 92, hy - 66, 44, math.radians(220), math.radians(335),
-          11, FUR_DARK)
-    # Eyes locked sideways on the noodles: pupils pushed right and up,
-    # which is where the comedy of concentration lives.
-    for ex in (hx - 92, hx + 92):
-        c.outlined_ellipse(ex, hy - 18, 40, 46, CLOUD, line=6)
-        c.circle(ex + 17, hy - 30, 21, INK)
-        c.circle(ex + 24, hy - 38, 7.5, CLOUD)
-        c.circle(ex + 9, hy - 19, 3.5, CLOUD)
-    # Nose with a broth droplet balanced on it.
-    c.outlined_ellipse(hx, hy + 58, 42, 30, INK, line=5)
-    c.ellipse(hx - 14, hy + 48, 15, 8, (120, 140, 180))
-    c.circle(hx + 34, hy + 40, 11, BROTH)
-    c.circle(hx + 30, hy + 36, 4, GOLD)
-    # Open slurping mouth, tongue out to meet the noodle strand.
-    c.outlined_ellipse(hx + 6, hy + 128, 62, 44, (122, 36, 40), line=6)
-    c.ellipse(hx + 10, hy + 148, 42, 24, (244, 116, 140))
-    c.capsule(hx + 10, hy + 136, hx + 10, hy + 162, 4, (214, 84, 110))
-    # Two little front teeth over the top lip.
-    c.rounded_rect(hx - 26, hy + 92, 24, 26, 7, CLOUD)
-    c.rounded_rect(hx + 4, hy + 92, 24, 26, 7, CLOUD)
-    c.capsule(hx - 26, hy + 92, hx + 28, hy + 92, 4, INK, alpha=110)
-    # Freckle dots on the muzzle.
-    for fx, fy in ((-78, 84), (-58, 98), (84, 84), (64, 100)):
-        c.circle(hx + fx, hy + fy, 4, FUR_DARK, alpha=160)
+def polygon(points, rgb, alpha=1.0):
+    """Scanline polygon fill (even-odd), points in output coords."""
+    ys = [p[1] for p in points]
+    y_lo, y_hi = int(min(ys) * SS), int(max(ys) * SS)
+    n = len(points)
+    for y in range(y_lo, y_hi + 1):
+        fy = (y + 0.5) / SS
+        nodes = []
+        for i in range(n):
+            x1, y1 = points[i]
+            x2, y2 = points[(i + 1) % n]
+            if (y1 <= fy < y2) or (y2 <= fy < y1):
+                nodes.append(x1 + (fy - y1) * (x2 - x1) / (y2 - y1))
+        nodes.sort()
+        for i in range(0, len(nodes) - 1, 2):
+            span(y, nodes[i] * SS, nodes[i + 1] * SS, rgb, alpha)
 
 
-def draw_helmet(c: Canvas) -> None:
-    """Glass bubble over the head, drawn after the face so it glints."""
-    hx, hy, r = 462, 372, 272
-    # Faint glass tint only at the edges; the face stays fully clear.
-    c.ring(hx, hy, r, r - 30, (170, 220, 255), alpha=52)
-    c.ring(hx, hy, r, r - 9, (214, 238, 255), alpha=200)
-    c.ring(hx, hy, r + 7, r, INK, alpha=150)
-    # Diagonal glint streaks on the upper-left glass.
-    c.capsule(hx - 196, hy - 150, hx - 104, hy - 228, 13, CLOUD, alpha=150)
-    c.capsule(hx - 168, hy - 108, hx - 108, hy - 168, 7, CLOUD, alpha=120)
-    c.arc(hx, hy, r - 44, math.radians(28), math.radians(86), 12,
-          CLOUD, alpha=80)
-    # Neck ring where helmet meets suit, with locking latches.
-    c.ellipse(hx, hy + 252, 196, 42, INK)
-    c.ellipse(hx, hy + 246, 196, 42, RIM)
-    c.ellipse(hx, hy + 238, 196, 34, SUIT)
-    for lx in (hx - 150, hx + 150):
-        c.rounded_rect(lx - 20, hy + 228, 40, 36, 9, ACCENT)
-        c.circle(lx, hy + 246, 7, GOLD)
+def capsule(x1, y1, x2, y2, width, rgb, alpha=1.0):
+    """Thick line segment with round caps."""
+    r = width / 2.0
+    steps = max(2, int(math.hypot(x2 - x1, y2 - y1) / 3))
+    for k in range(steps + 1):
+        t = k / steps
+        disc(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, r, rgb, alpha)
 
 
-def draw_arms_cup_and_noodles(c: Canvas) -> None:
-    """Paws, ramen cup, chopsticks and the great slurp itself."""
-    # Lower arm reaches out to steady the cup at paw's length.
-    c.capsule(640, 700, 742, 706, 54, INK)
-    c.capsule(640, 700, 742, 706, 45, SUIT)
-    c.arc(664, 700, 46, math.radians(-70), math.radians(80), 18, ACCENT)
-    # Raised arm holding the chopsticks up by the helmet.
-    c.capsule(628, 584, 748, 472, 54, INK)
-    c.capsule(628, 584, 748, 472, 45, SUIT)
-    c.arc(668, 552, 46, math.radians(-120), math.radians(10), 18, TEAL)
-
-    # Ramen cup: tapered tub, broth surface, label band.
-    cup = [(726, 612), (922, 612), (888, 792), (760, 792)]
-    c.outlined_polygon(cup, CUP, line=9)
-    c.polygon([(738, 690), (910, 690), (900, 742), (748, 742)], CREAM)
-    c.circle(824, 716, 27, GOLD)
-    c.circle(824, 716, 27, INK, alpha=0)
-    c.arc(824, 716, 19, math.radians(20), math.radians(330), 7, CUP)
-    c.circle(824, 716, 6, CUP)
-    c.ellipse(824, 612, 98, 30, INK)
-    c.ellipse(824, 610, 94, 27, BROTH)
-    c.ellipse(792, 602, 40, 12, GOLD, alpha=190)
-    # Noodle mound heaped above the broth.
-    for mx, my, mr in ((776, 592, 34), (824, 578, 40), (872, 594, 32),
-                       (800, 566, 30), (850, 566, 28)):
-        c.outlined_ellipse(mx, my, mr, mr * 0.62, NOODLE, line=5)
-    for sx in (772, 806, 840, 874):
-        c.arc(sx, 584, 17, math.radians(180), math.radians(360), 6, BROTH)
-    # Green onion rings and a narutomaki slice on top.
-    for gx, gy in ((788, 596), (838, 588), (866, 604)):
-        c.ring(gx, gy, 9, 4.5, LAND)
-    c.circle(812, 574, 17, CLOUD)
-    c.arc(812, 574, 10, math.radians(0), math.radians(300), 6, PINK)
-    # Paw gripping the cup's near edge, toes over the rim.
-    c.outlined_ellipse(742, 700, 44, 38, FUR, line=7)
-    for tx in (-24, 0, 24):
-        c.capsule(742 + tx, 676, 742 + tx, 700, 4, FUR_DARK)
-
-    # Chopsticks from the raised paw through the lifted noodle bundle,
-    # tips poking out past it so they read as chopsticks, not string.
-    c.capsule(736, 452, 902, 566, 10, INK)
-    c.capsule(736, 452, 902, 566, 6.5, (146, 92, 48))
-    c.capsule(762, 476, 920, 544, 10, INK)
-    c.capsule(762, 476, 920, 544, 6.5, (170, 112, 58))
-    # Paw wrapped around the chopstick ends.
-    c.outlined_ellipse(750, 466, 46, 40, FUR, line=7)
-    for tx, ty in ((-22, -14), (2, -22), (24, -8)):
-        c.capsule(750 + tx, 466 + ty, 750 + tx + 8, 466 + ty + 22, 4,
-                   FUR_DARK)
-    c.ellipse(736, 482, 17, 12, PINK)
-
-    # Lifted bundle: strands draping from chopsticks back to the cup.
-    for i, sway in enumerate((-46, -22, 0, 24, 48)):
-        c.bezier((868 + sway * 0.3, 540), (838 + sway, 600),
-                 (872 + sway, 640), (824 + sway * 0.8, 606),
-                 6.5, NOODLE)
-        c.bezier((868 + sway * 0.3, 540), (838 + sway, 600),
-                 (872 + sway, 640), (824 + sway * 0.8, 606),
-                 2.6, BROTH, alpha=140)
-    c.outlined_ellipse(870, 538, 40, 26, NOODLE, line=5)
-    c.arc(858, 532, 16, math.radians(180), math.radians(380), 6, BROTH)
-    c.arc(886, 540, 13, math.radians(160), math.radians(360), 6, BROTH)
-
-    # THE slurp: one long strand from the bundle to the open mouth,
-    # sagging and waving because gravity is not helping.
-    c.bezier((842, 528), (720, 470), (640, 586), (512, 528), 8, INK,
-             alpha=70)
-    c.bezier((842, 524), (720, 466), (640, 582), (512, 524), 6, NOODLE)
-    c.bezier((842, 524), (720, 466), (640, 582), (512, 524), 2.4,
-             BROTH, alpha=150)
-    # A second, thinner strand escaping upward in a loop.
-    c.bezier((856, 516), (800, 420), (900, 380), (884, 470), 5, NOODLE)
-    c.circle(884, 474, 8, BROTH)
+def polyline(points, width, rgb, alpha=1.0):
+    for i in range(len(points) - 1):
+        capsule(points[i][0], points[i][1],
+                points[i + 1][0], points[i + 1][1], width, rgb, alpha)
 
 
-def draw_floating_bits(c: Canvas) -> None:
-    """Weightless extras: egg, fish cake, droplets, motion swooshes."""
-    # Halved egg drifting by the left ear, yolk first.
-    c.outlined_ellipse(150, 330, 44, 56, CLOUD, line=7)
-    c.circle(150, 342, 26, GOLD)
-    c.circle(141, 333, 8, (255, 226, 140))
-    # Fish-cake slice spinning near the cup.
-    c.outlined_ellipse(922, 404, 40, 40, CLOUD, line=7)
-    c.arc(922, 404, 24, math.radians(10), math.radians(320), 10, PINK)
-    c.arc(922, 404, 11, math.radians(190), math.radians(500), 8, PINK)
-    # Broth droplets beading in mid-air around the slurp path.
-    for dx, dy, dr in ((660, 500, 12), (606, 552, 9), (724, 566, 8),
-                       (560, 486, 7), (792, 478, 10), (694, 428, 7),
-                       (902, 640, 9), (700, 640, 7), (540, 600, 6)):
-        c.circle(dx, dy, dr, BROTH)
-        c.circle(dx - dr * 0.35, dy - dr * 0.35, dr * 0.32, GOLD)
-    # A stray noodle loop orbiting the helmet like a tiny satellite.
-    c.arc(462, 372, 306, math.radians(-96), math.radians(-38), 9, NOODLE)
-    c.circle(462 + 306 * math.cos(math.radians(-38)),
-             372 + 306 * math.sin(math.radians(-38)), 10, BROTH)
-    # Gentle tumble swooshes by the boots.
-    c.arc(300, 922, 104, math.radians(120), math.radians(190), 9,
-          CLOUD, alpha=110)
-    c.arc(690, 926, 104, math.radians(-10), math.radians(58), 9,
-          CLOUD, alpha=110)
-    # Sparkles: four-point stars where the light catches things.
-    for sx, sy, sr in ((238, 470, 20), (896, 268, 24), (640, 196, 17),
-                       (140, 620, 16)):
-        c.polygon([(sx, sy - sr), (sx + sr * 0.28, sy - sr * 0.28),
-                   (sx + sr, sy), (sx + sr * 0.28, sy + sr * 0.28),
-                   (sx, sy + sr), (sx - sr * 0.28, sy + sr * 0.28),
-                   (sx - sr, sy), (sx - sr * 0.28, sy - sr * 0.28)],
-                  (255, 240, 180))
+def bezier(p0, p1, p2, p3, width, rgb, alpha=1.0):
+    pts = []
+    for k in range(41):
+        t = k / 40.0
+        u = 1.0 - t
+        x = (u ** 3 * p0[0] + 3 * u * u * t * p1[0]
+             + 3 * u * t * t * p2[0] + t ** 3 * p3[0])
+        y = (u ** 3 * p0[1] + 3 * u * u * t * p1[1]
+             + 3 * u * t * t * p2[1] + t ** 3 * p3[1])
+        pts.append((x, y))
+    polyline(pts, width, rgb, alpha)
+    return pts
 
 
-def render() -> Canvas:
-    c = Canvas()
-    draw_cabin_and_window(c)
-    draw_backpack_and_legs(c)
-    draw_body(c)
-    draw_head(c)
-    draw_helmet(c)
-    draw_arms_cup_and_noodles(c)
-    draw_floating_bits(c)
-    return c
+def arc(cx, cy, r, a0, a1, width, rgb, alpha=1.0):
+    pts = []
+    steps = max(4, int(abs(a1 - a0) * r / 6))
+    for k in range(steps + 1):
+        a = a0 + (a1 - a0) * k / steps
+        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    polyline(pts, width, rgb, alpha)
 
 
-def encode_png(c: Canvas) -> bytes:
-    """Minimal PNG writer: IHDR, one zlib IDAT, IEND. Stdlib only."""
-    raw = bytearray()
-    stride = c.w * 3
-    for y in range(c.h):
-        raw.append(0)  # filter type 0 (None) for every scanline
-        raw += c.px[y * stride:(y + 1) * stride]
+def outlined_ellipse(cx, cy, rx, ry, fill, line, lw=7):
+    ellipse(cx, cy, rx + lw, ry + lw, line)
+    ellipse(cx, cy, rx, ry, fill)
 
-    def chunk(tag: bytes, data: bytes) -> bytes:
+
+def outlined_polygon(points, fill, line, lw=7):
+    polygon(points, fill)
+    polyline(points + [points[0]], lw, line)
+
+
+# ---------------------------------------------------------------- palette
+INK = (38, 32, 66)          # deep navy outline
+WALL_TOP = (16, 92, 110)    # saturated teal cabin wall
+WALL_BOT = (10, 54, 84)
+SPACE_TOP = (24, 30, 92)
+SPACE_BOT = (8, 12, 48)
+RIM = (244, 114, 32)        # porthole orange
+RIM_DARK = (178, 62, 18)
+EARTH = (34, 128, 224)
+EARTH_DEEP = (22, 92, 190)
+LAND = (52, 196, 104)
+LAND_DARK = (34, 158, 84)
+CLOUD = (245, 250, 255)
+FUR = (242, 150, 52)        # corgi orange
+FUR_DARK = (214, 112, 30)
+FUR_LIGHT = (252, 190, 96)
+CREAM = (255, 244, 222)
+PINK = (250, 140, 150)
+SUIT = (248, 250, 252)
+SUIT_SHADE = (196, 214, 230)
+RED = (226, 48, 56)
+TEAL = (20, 176, 176)
+NOODLE = (255, 206, 84)
+NOODLE_DARK = (224, 158, 40)
+BROTH = (250, 164, 60)
+CUP = (226, 48, 56)
+CUP_DARK = (172, 30, 44)
+YOLK = (255, 176, 32)
+GLASS = (168, 226, 255)
+
+
+def star(cx, cy, r, rgb=(255, 246, 200)):
+    polygon([(cx, cy - r), (cx + r * 0.28, cy - r * 0.28),
+             (cx + r, cy), (cx + r * 0.28, cy + r * 0.28),
+             (cx, cy + r), (cx - r * 0.28, cy + r * 0.28),
+             (cx - r, cy), (cx - r * 0.28, cy - r * 0.28)], rgb)
+
+
+def draw_cabin_and_window():
+    """Teal cabin wall, one huge round window, Earth filling its base."""
+    vgrad(0, 0, W, H, WALL_TOP, WALL_BOT)
+    # wall panel seams + hazard stripes in the corners, kept at the edges
+    for x in (64, 960):
+        rect(x, 0, x + 6, H, (8, 44, 66))
+    for k in range(6):
+        polygon([(k * 44, 0), (k * 44 + 24, 0), (k * 44 + 24 - 60, 60),
+                 (k * 44 - 60, 60)], (250, 190, 40) if k % 2 else INK)
+        polygon([(W - k * 44, H), (W - k * 44 - 24, H),
+                 (W - k * 44 - 24 + 60, H - 60), (W - k * 44 + 60, H - 60)],
+                (250, 190, 40) if k % 2 else INK)
+
+    cx, cy, r_out, r_in = 512, 462, 442, 392
+    disc(cx, cy, r_out + 10, INK)
+    disc(cx, cy, r_out, RIM)
+    disc(cx, cy, r_in + 14, RIM_DARK)
+    # space inside the glass: gradient clipped to the inner disc
+    for row in range(int(cy - r_in), int(cy + r_in) + 1):
+        t = (row - (cy - r_in)) / (2 * r_in)
+        rgb = tuple(int(SPACE_TOP[i] + (SPACE_BOT[i] - SPACE_TOP[i]) * t)
+                    for i in range(3))
+        dy = row - cy
+        dx = math.sqrt(max(0.0, r_in * r_in - dy * dy))
+        rect(cx - dx, row, cx + dx, row + 1, rgb)
+    clip = (cx, cy, r_in)
+    # stars, denser away from where the corgi will sit
+    seed = 1234567
+    for _ in range(150):
+        seed = (seed * 1103515245 + 12345) % (2 ** 31)
+        sx = cx - r_in + (seed % (2 * r_in))
+        seed = (seed * 1103515245 + 12345) % (2 ** 31)
+        sy = cy - r_in + (seed % (2 * r_in))
+        if math.hypot(sx - cx, sy - cy) < r_in - 14:
+            disc(sx, sy, 2 + (seed % 3), (255, 250, 220))
+    for sx, sy, sr in ((196, 196, 17), (842, 168, 14), (884, 420, 12),
+                       (150, 470, 11), (760, 250, 10)):
+        star(sx, sy, sr)
+    # a small ringed planet, top right, for the space read
+    disc(806, 238, 30, INK, clip=clip)
+    disc(806, 238, 26, (250, 170, 90), clip=clip)
+    ellipse(806, 246, 26, 9, (226, 120, 70), clip=clip)
+    disc(794, 226, 8, (252, 210, 150), clip=clip)
+
+    # Earth: a huge arc across the bottom of the window
+    disc(512, 928, 560, EARTH_DEEP, clip=clip)
+    disc(512, 908, 560, EARTH, clip=clip)
+    for bx, by, brx, bry, col in (
+            (300, 712, 120, 52, LAND), (430, 762, 96, 44, LAND_DARK),
+            (640, 728, 132, 56, LAND), (770, 780, 92, 40, LAND_DARK),
+            (520, 686, 70, 30, LAND), (196, 776, 74, 34, LAND_DARK)):
+        ellipse(bx, by, brx, bry, col, clip=clip)
+    for bx, by, brx, bry in ((340, 676, 110, 24), (600, 668, 130, 26),
+                             (760, 726, 96, 20), (250, 748, 84, 18),
+                             (500, 748, 120, 22)):
+        ellipse(bx, by, brx, bry, CLOUD, alpha=0.92, clip=clip)
+    # atmosphere glow along Earth's limb
+    for k in range(61):
+        a = math.radians(205 + 130 * k / 60)
+        px, py = 512 + 556 * math.cos(a), 908 + 556 * math.sin(a)
+        if math.hypot(px - cx, py - cy) < r_in - 6:
+            disc(px, py, 6, (150, 220, 255), alpha=0.85)
+
+    # porthole bolts around the rim
+    for k in range(12):
+        a = k * math.pi / 6 + 0.13
+        bx, by = cx + 417 * math.cos(a), cy + 417 * math.sin(a)
+        disc(bx, by, 13, INK)
+        disc(bx, by, 9, (255, 214, 120))
+        disc(bx - 3, by - 3, 3, (255, 244, 200))
+
+
+FONT = {
+    "R": ("11110", "10001", "11110", "10100", "10010"),
+    "A": ("01110", "10001", "11111", "10001", "10001"),
+    "M": ("10001", "11011", "10101", "10001", "10001"),
+    "E": ("11111", "10000", "11110", "10000", "11111"),
+    "N": ("10001", "11001", "10101", "10011", "10001"),
+    "H": ("10001", "10001", "11111", "10001", "10001"),
+    "O": ("01110", "10001", "10001", "10001", "01110"),
+    "T": ("11111", "00100", "00100", "00100", "00100"),
+    "!": ("00100", "00100", "00100", "00000", "00100"),
+}
+
+
+def draw_text(text, x, y, scale, rgb):
+    cx = x
+    for ch in text:
+        glyph = FONT.get(ch)
+        if glyph:
+            for row_i, row in enumerate(glyph):
+                for col_i, bit in enumerate(row):
+                    if bit == "1":
+                        rect(cx + col_i * scale, y + row_i * scale,
+                             cx + (col_i + 1) * scale - 1,
+                             y + (row_i + 1) * scale - 1, rgb)
+        cx += 6 * scale
+
+
+def draw_suit_and_paws():
+    """Tiny white spacesuit under the huge head, short legs kicking free."""
+    # backpack peeking behind the left shoulder
+    outlined_polygon([(238, 640), (318, 612), (336, 820), (252, 848)],
+                     TEAL, INK, 7)
+    rect(262, 660, 306, 700, (16, 130, 140))
+    disc(284, 742, 17, RED)
+    disc(284, 742, 8, (255, 190, 190))
+    # torso: a rounded trapezoid, deliberately small under the head
+    outlined_polygon([(318, 622), (548, 622), (596, 856), (272, 856)],
+                     SUIT, INK, 8)
+    polygon([(318, 622), (548, 622), (566, 716), (302, 716)], SUIT_SHADE)
+    # chest control panel with chunky buttons
+    outlined_polygon([(372, 688), (496, 688), (504, 786), (364, 786)],
+                     (24, 64, 96), INK, 6)
+    for bx, by, col in ((398, 716, RED), (434, 716, (255, 196, 40)),
+                        (470, 716, (64, 220, 130)), (398, 752, TEAL),
+                        (434, 752, (250, 140, 200)), (470, 752, (120, 170, 255))):
+        disc(bx, by, 13, INK)
+        disc(bx, by, 10, col)
+        disc(bx - 3, by - 3, 3, (255, 255, 255))
+    # belt + red suit stripes
+    rect(286, 812, 582, 840, RED)
+    rect(404, 812, 464, 840, (255, 196, 40))
+    capsule(322, 640, 300, 800, 13, RED)
+    capsule(546, 640, 568, 800, 13, RED)
+    # short legs and orange boots, kicked apart in zero gravity
+    capsule(356, 850, 306, 922, 52, SUIT)
+    capsule(356, 850, 306, 922, 52, SUIT)
+    polyline([(356, 850), (306, 922)], 58, INK)
+    polyline([(356, 850), (306, 922)], 46, SUIT)
+    polyline([(516, 850), (574, 916)], 58, INK)
+    polyline([(516, 850), (574, 916)], 46, SUIT)
+    outlined_ellipse(288, 938, 58, 34, RIM, INK, 7)
+    outlined_ellipse(596, 932, 58, 34, RIM, INK, 7)
+    rect(240, 952, 336, 966, INK)
+    rect(548, 946, 644, 960, INK)
+    # left arm waving, paw open toward the viewer
+    polyline([(322, 660), (196, 560)], 62, INK)
+    polyline([(322, 660), (196, 560)], 50, SUIT)
+    capsule(232, 596, 208, 572, 16, RED)
+    outlined_ellipse(168, 524, 52, 58, FUR, INK, 7)
+    for tx, ty in ((130, 486), (162, 468), (196, 482)):
+        outlined_ellipse(tx, ty, 17, 24, FUR, INK, 5)
+    ellipse(168, 538, 26, 22, PINK)
+    for tx, ty in ((138, 502), (168, 494), (196, 504)):
+        ellipse(tx, ty, 9, 11, PINK)
+
+
+def draw_head():
+    """The big cheerful face: ears up, eyes on the noodle, slurping."""
+    # ears first, tall and unmistakably corgi
+    outlined_polygon([(232, 336), (176, 104), (362, 188), (374, 318)],
+                     FUR, INK, 8)
+    outlined_polygon([(634, 336), (692, 104), (504, 188), (492, 318)],
+                     FUR, INK, 8)
+    polygon([(248, 302), (214, 158), (332, 218), (342, 302)], PINK)
+    polygon([(618, 302), (654, 158), (534, 218), (524, 302)], PINK)
+    # head
+    outlined_ellipse(433, 428, 238, 208, FUR, INK, 9)
+    ellipse(433, 356, 196, 128, FUR_LIGHT)
+    ellipse(433, 428, 238, 208, FUR, alpha=0.0)
+    # cream forehead blaze and muzzle
+    polygon([(398, 232), (468, 232), (452, 420), (414, 420)], CREAM)
+    outlined_ellipse(433, 524, 156, 112, CREAM, INK, 6)
+    ellipse(322, 500, 62, 48, (252, 176, 120))
+    ellipse(544, 500, 62, 48, (252, 176, 120))
+    ellipse(300, 512, 34, 24, PINK, alpha=0.75)
+    ellipse(566, 512, 34, 24, PINK, alpha=0.75)
+    # raised happy brows
+    arc(348, 356, 52, math.radians(205), math.radians(325), 13, INK)
+    arc(518, 356, 52, math.radians(215), math.radians(335), 13, INK)
+    # big eyes, both pupils slid right-down toward the escaping noodle
+    for ex in (348, 518):
+        outlined_ellipse(ex, 416, 47, 56, (255, 255, 255), INK, 6)
+        disc(ex + 20, 436, 27, (52, 34, 24))
+        disc(ex + 20, 436, 15, (16, 12, 10))
+        disc(ex + 29, 426, 9, (255, 255, 255))
+        disc(ex + 10, 448, 5, (255, 255, 255))
+    # nose
+    outlined_ellipse(433, 496, 44, 32, (64, 36, 44), INK, 6)
+    ellipse(418, 486, 15, 9, (150, 110, 120))
+    capsule(433, 526, 433, 544, 7, INK)
+    # open slurping mouth, tongue out, noodle lands here later
+    outlined_ellipse(433, 588, 62, 48, (120, 34, 44), INK, 7)
+    ellipse(433, 606, 42, 28, (196, 64, 84))
+    outlined_ellipse(452, 634, 34, 20, PINK, INK, 5)
+    # happy cheek creases
+    arc(330, 552, 44, math.radians(20), math.radians(110), 8, FUR_DARK)
+    arc(536, 552, 44, math.radians(70), math.radians(160), 8, FUR_DARK)
+    # a few freckle dots on the muzzle
+    for fx, fy in ((372, 536), (392, 552), (474, 552), (494, 536)):
+        disc(fx, fy, 5, FUR_DARK)
+
+
+def draw_helmet():
+    """Glass bubble over the head, drawn after the face so it reads as glass."""
+    disc(433, 420, 304, GLASS, alpha=0.10)
+    ring(433, 420, 308, 292, (210, 244, 255))
+    ring(433, 420, 292, 286, (120, 196, 235))
+    arc(433, 420, 262, math.radians(196), math.radians(262), 20,
+        (255, 255, 255), alpha=0.75)
+    arc(433, 420, 262, math.radians(24), math.radians(58), 13,
+        (255, 255, 255), alpha=0.5)
+    # collar ring where helmet meets suit
+    outlined_ellipse(433, 682, 152, 26, (255, 196, 40), INK, 7)
+    ellipse(433, 675, 152, 20, (255, 220, 110))
+    for bx in (336, 392, 433, 474, 530):
+        disc(bx, 682, 8, INK)
+        disc(bx, 682, 5, (255, 240, 200))
+    # little antenna with a blinking ball, noodle will loop near it
+    capsule(640, 250, 706, 158, 11, INK)
+    disc(714, 148, 24, INK)
+    disc(714, 148, 19, RED)
+    disc(706, 140, 7, (255, 200, 200))
+
+
+def draw_ramen_cup():
+    """Big instant-ramen cup floating lower right, tilted, label readable."""
+    # cup body, slightly tapered, with a cream label band
+    outlined_polygon([(646, 690), (916, 690), (872, 928), (690, 928)],
+                     CUP, INK, 8)
+    polygon([(660, 756), (902, 756), (888, 856), (674, 856)], CREAM)
+    polygon([(646, 690), (916, 690), (908, 736), (654, 736)], CUP_DARK)
+    draw_text("RAMEN", 676, 784, 8, CUP)
+    draw_text("HOT!", 712, 874, 6, (255, 220, 120))
+    # steam curls rising and drifting sideways in zero gravity
+    for sx, sway in ((706, -26), (782, 30), (852, -18)):
+        bezier((sx, 648), (sx + sway, 606), (sx - sway, 574),
+               (sx + sway // 2, 540), 10, (255, 255, 255), alpha=0.4)
+    # broth surface and the noodle mound
+    outlined_ellipse(781, 688, 142, 46, BROTH, INK, 7)
+    ellipse(781, 680, 126, 36, (255, 196, 96))
+    for k in range(9):
+        a = k * 0.9
+        nx = 781 + 92 * math.cos(a)
+        ny = 676 + 22 * math.sin(a * 1.7)
+        arc(nx, ny, 30, math.radians(180), math.radians(360), 11,
+            NOODLE_DARK)
+        arc(nx, ny - 3, 30, math.radians(180), math.radians(360), 7,
+            NOODLE)
+    # halved egg and narutomaki riding the broth
+    outlined_ellipse(690, 676, 40, 27, (255, 252, 240), INK, 5)
+    disc(690, 674, 16, YOLK)
+    disc(684, 668, 5, (255, 224, 150))
+    outlined_ellipse(884, 682, 34, 24, (255, 252, 240), INK, 5)
+    arc(884, 682, 15, 0, math.radians(300), 8, PINK)
+    # spring-onion flecks
+    for gx, gy in ((736, 662), (806, 656), (842, 694), (724, 700),
+                   (790, 702)):
+        disc(gx, gy, 8, (52, 196, 104))
+        disc(gx, gy, 4, (190, 245, 200))
+
+
+def draw_chopsticks_and_noodles():
+    """Right paw grips chopsticks; one strand escapes all the way to the mouth."""
+    # the lifted noodle bundle above the cup
+    for k, off in enumerate((-44, -26, -9, 9, 26, 44)):
+        bezier((781 + off, 566), (766 + off, 616), (796 + off, 640),
+               (778 + off, 684), 15, NOODLE_DARK)
+        bezier((781 + off, 566), (766 + off, 616), (796 + off, 640),
+               (778 + off, 684), 10, NOODLE)
+    ellipse(781, 562, 62, 30, NOODLE)
+    arc(781, 560, 44, math.radians(180), math.radians(360), 10,
+        NOODLE_DARK)
+    # chopsticks from the paw to the bundle, tips pinching it
+    capsule(612, 618, 792, 540, 17, INK)
+    capsule(612, 618, 792, 540, 11, (150, 92, 44))
+    capsule(624, 656, 800, 574, 17, INK)
+    capsule(624, 656, 800, 574, 11, (176, 112, 56))
+    # right arm + paw wrapped over the sticks
+    polyline([(548, 668), (618, 636)], 62, INK)
+    polyline([(548, 668), (618, 636)], 50, SUIT)
+    capsule(584, 650, 604, 640, 16, RED)
+    outlined_ellipse(626, 632, 46, 42, FUR, INK, 7)
+    for tx, ty in ((604, 606), (634, 600), (660, 612)):
+        outlined_ellipse(tx, ty, 15, 20, FUR, INK, 5)
+    ellipse(626, 646, 20, 16, PINK)
+    # THE strand: from the bundle, looping in zero gravity into the mouth
+    bezier((742, 556), (640, 470), (560, 640), (486, 584), 21, NOODLE_DARK)
+    bezier((742, 556), (640, 470), (560, 640), (486, 584), 14, NOODLE)
+    bezier((742, 556), (676, 512), (612, 560), (540, 566), 8,
+           (255, 232, 160))
+    # a second runaway strand orbiting the helmet like a satellite
+    arc(714, 148, 44, math.radians(200), math.radians(520), 14,
+        NOODLE_DARK)
+    arc(714, 148, 44, math.radians(200), math.radians(520), 9, NOODLE)
+    # loose noodle curls drifting free
+    for cx, cy, r in ((150, 760, 34), (918, 330, 30), (120, 300, 26)):
+        arc(cx, cy, r, math.radians(20), math.radians(330), 13,
+            NOODLE_DARK)
+        arc(cx, cy, r, math.radians(20), math.radians(330), 8, NOODLE)
+        arc(cx, cy, r - 14, math.radians(140), math.radians(430), 8,
+            NOODLE)
+
+
+def draw_floating_bits():
+    """Broth droplets, a spare egg half, fish cake and seasoning packet."""
+    for dx, dy, dr in ((712, 420, 16), (724, 512, 12), (664, 300, 11),
+                       (880, 540, 14), (210, 880, 13), (930, 800, 11),
+                       (300, 150, 10)):
+        disc(dx, dy, dr + 4, INK)
+        disc(dx, dy, dr, (255, 176, 72))
+        disc(dx - dr // 3, dy - dr // 3, max(3, dr // 3),
+             (255, 236, 190))
+    # spare egg half tumbling top-left of the cup
+    outlined_ellipse(918, 452, 46, 36, (255, 252, 240), INK, 6)
+    disc(918, 450, 20, YOLK)
+    disc(910, 442, 6, (255, 224, 150))
+    # narutomaki slice near the waving paw
+    outlined_ellipse(128, 660, 40, 40, (255, 252, 240), INK, 6)
+    arc(128, 660, 22, math.radians(10), math.radians(330), 11, PINK)
+    disc(128, 660, 8, PINK)
+    # seasoning packet, tilted, bottom-left
+    outlined_polygon([(96, 812), (196, 776), (226, 862), (126, 898)],
+                     (255, 196, 40), INK, 6)
+    polygon([(104, 826), (192, 794), (200, 820), (112, 852)], RED)
+    draw_text("HOT!", 116, 834, 4, (255, 255, 255))
+    # sparkle accents
+    for sx, sy, sr in ((96, 150, 16), (950, 120, 15), (956, 640, 13),
+                       (84, 500, 12)):
+        star(sx, sy, sr, (255, 226, 130))
+
+
+def downsample():
+    """Box-downsample the supersampled framebuffer to 1024x1024 RGB rows."""
+    rows = []
+    for y in range(H):
+        row = bytearray(W * 3)
+        base0 = (2 * y) * FW * 3
+        base1 = (2 * y + 1) * FW * 3
+        for x in range(W):
+            i0 = base0 + 6 * x
+            i1 = base1 + 6 * x
+            o = 3 * x
+            row[o] = (FB[i0] + FB[i0 + 3] + FB[i1] + FB[i1 + 3] + 2) >> 2
+            row[o + 1] = (FB[i0 + 1] + FB[i0 + 4] + FB[i1 + 1]
+                          + FB[i1 + 4] + 2) >> 2
+            row[o + 2] = (FB[i0 + 2] + FB[i0 + 5] + FB[i1 + 2]
+                          + FB[i1 + 5] + 2) >> 2
+        rows.append(bytes(row))
+    return rows
+
+
+def write_png(path, rows):
+    def chunk(tag, data):
         return (struct.pack(">I", len(data)) + tag + data
                 + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
 
-    ihdr = struct.pack(">IIBBBBB", c.w, c.h, 8, 2, 0, 0, 0)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
-            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
-            + chunk(b"IEND", b""))
+    raw = b"".join(b"\x00" + row for row in rows)
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw, 9))
+           + chunk(b"IEND", b""))
+    with open(path, "wb") as fh:
+        fh.write(png)
+    return len(png)
 
 
-def main(argv: list[str]) -> int:
-    out_path = argv[1] if len(argv) > 1 else "/output/entry.png"
-    data = encode_png(render())
-    assert len(data) <= 1024 * 1024, "PNG over the 1 MiB gate"
-    with open(out_path, "wb") as handle:
-        handle.write(data)
-    return 0
+def main():
+    draw_cabin_and_window()
+    draw_suit_and_paws()
+    draw_head()
+    draw_helmet()
+    draw_ramen_cup()
+    draw_chopsticks_and_noodles()
+    draw_floating_bits()
+    os.makedirs("/output", exist_ok=True)
+    size = write_png("/output/entry.png", downsample())
+    print(f"wrote /output/entry.png {W}x{H} {size} bytes")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv))
+    main()
